@@ -1,0 +1,1 @@
+gpui_renderer_wgpu: Native embedders can render a scene into a host-owned WGPU texture with premultiplied alpha and receive its GPU submission index without presenting a window or reading pixels back to the CPU.

@@ -200,8 +200,8 @@ impl WgpuContext {
         Ok(created)
     }
 
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
@@ -263,7 +263,7 @@ impl WgpuContext {
         ))
     }
 
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    #[cfg(not(target_family = "wasm"))]
     /// Both candidates are 8-bit RGBA-ordered or BGRA-ordered formats: headless readback
     /// copies rows as 4 bytes per pixel and only swizzles, so no other formats may be added
     /// here without updating it.

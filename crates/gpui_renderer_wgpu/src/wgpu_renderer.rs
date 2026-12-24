@@ -1162,7 +1162,7 @@ impl WgpuRenderer {
         let target = core.create_render_target(size);
         let pixels = core
             .render_frame(scene, &target.view, size, clear_color, None)
-            .and_then(|()| core.read_render_target(&target));
+            .and_then(|_| core.read_render_target(&target));
         // A GPU error explains a failed readback, so report it first.
         if let Some(error) = self
             .device_errors
@@ -1433,7 +1433,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
-    ) -> Result<()> {
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
             "invalid render target size: {size:?}"
@@ -1474,7 +1474,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
-    ) -> Result<()> {
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1662,10 +1662,10 @@ impl WgpuRendererCore {
             }
         }
 
-        self.resources()
+        Ok(self
+            .resources()
             .queue
-            .submit(std::iter::once(encoder.finish()));
-        Ok(())
+            .submit(std::iter::once(encoder.finish())))
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
@@ -2359,6 +2359,156 @@ impl WgpuRenderer {
     }
 }
 
+/// A native WGPU renderer for embedding GPUI scenes in another GPU pipeline.
+///
+/// Unlike the screenshot renderer, this draws into a texture supplied by the
+/// host, without a native surface, presentation, or CPU readback. Construct
+/// scenes using this renderer's sprite atlas. The host controls the texture's
+/// lifetime and may sample or copy it from subsequent submissions on the same
+/// WGPU queue.
+#[cfg(not(target_family = "wasm"))]
+pub struct WgpuOffscreenRenderer {
+    context: WgpuContext,
+    core: WgpuRendererCore,
+    target_format: wgpu::TextureFormat,
+    observed_error_generation: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl WgpuOffscreenRenderer {
+    /// Creates a new GPU context without a window. Hosts with an existing
+    /// GPUI WGPU context can share it with [Self::with_context].
+    pub fn new() -> Result<Self> {
+        let (context, format) = WgpuContext::create_headless()?;
+        Self::with_context(&context, format)
+    }
+
+    /// Creates a renderer using an existing GPUI WGPU context and an 8-bit
+    /// non-sRGB RGBA or BGRA target format. The output stores GPUI's
+    /// sRGB-encoded color values unchanged, with premultiplied alpha.
+    pub fn with_context(context: &WgpuContext, format: wgpu::TextureFormat) -> Result<Self> {
+        anyhow::ensure!(
+            matches!(
+                format,
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+            ),
+            "unsupported offscreen target format: {format:?}"
+        );
+        let features = context.adapter.get_texture_format_features(format);
+        anyhow::ensure!(
+            features
+                .allowed_usages
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                && features
+                    .flags
+                    .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE),
+            "adapter cannot blend into offscreen target format {format:?}"
+        );
+        anyhow::ensure!(!context.device_lost(), "GPU device was lost");
+        let observed_error_generation = context.errors().current_generation();
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
+        let core = WgpuRendererCore::new(
+            context,
+            atlas,
+            format,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+        );
+        let mut renderer = Self {
+            context: context.clone(),
+            core,
+            target_format: format,
+            observed_error_generation,
+        };
+        renderer.check_gpu_errors()?;
+        Ok(renderer)
+    }
+
+    /// The context whose device and queue must be used for target textures
+    /// and subsequent GPU work consuming the rendered pixels.
+    pub fn context(&self) -> &WgpuContext {
+        &self.context
+    }
+
+    /// The required format of the host's target texture.
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
+    /// The atlas to return from the embedding platform window.
+    pub fn sprite_atlas(&self) -> &Rc<WgpuAtlas> {
+        &self.core.atlas
+    }
+
+    /// Renders the whole scene, clearing the target to transparent black first.
+    ///
+    /// The target must belong to this renderer's device, be a single-sampled
+    /// 2D texture with one layer and one mip level, use [Self::target_format],
+    /// and include `RENDER_ATTACHMENT` usage. As for other WGPU operations,
+    /// the caller is responsible for using resources from the correct device.
+    ///
+    /// Returns the submission index without waiting for GPU completion.
+    /// Later submissions on the same queue can consume the texture directly.
+    /// Cross-device or external-API sharing and synchronization are the
+    /// host's responsibility; this method does not export a native handle.
+    pub fn render_to_texture(
+        &mut self,
+        scene: &Scene,
+        target: &wgpu::Texture,
+    ) -> Result<wgpu::SubmissionIndex> {
+        self.check_gpu_errors()?;
+        anyhow::ensure!(
+            target.format() == self.target_format,
+            "offscreen target format {:?} does not match {:?}",
+            target.format(),
+            self.target_format
+        );
+        anyhow::ensure!(
+            target.dimension() == wgpu::TextureDimension::D2
+                && target.depth_or_array_layers() == 1
+                && target.mip_level_count() == 1
+                && target.sample_count() == 1,
+            "offscreen target must be a single-layer, single-mip, single-sampled 2D texture"
+        );
+        anyhow::ensure!(
+            target
+                .usage()
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+            "offscreen target requires RENDER_ATTACHMENT usage"
+        );
+        anyhow::ensure!(
+            target.width() <= self.core.max_texture_size
+                && target.height() <= self.core.max_texture_size,
+            "offscreen target exceeds maximum texture dimension {}",
+            self.core.max_texture_size
+        );
+        let size = Size {
+            width: DevicePixels(i32::try_from(target.width())?),
+            height: DevicePixels(i32::try_from(target.height())?),
+        };
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let submission = self
+            .core
+            .render_frame(scene, &view, size, wgpu::Color::TRANSPARENT, None);
+        if self.core.atlas.take_dropped_textures() {
+            self.core.atlas.schedule_reclaim_poll();
+        }
+        self.check_gpu_errors()?;
+        submission?.context("offscreen frame submission did not start")
+    }
+
+    fn check_gpu_errors(&mut self) -> Result<()> {
+        anyhow::ensure!(!self.context.device_lost(), "GPU device was lost");
+        if let Some(error) = self
+            .context
+            .errors()
+            .observe_error(&mut self.observed_error_generation)
+        {
+            anyhow::bail!("GPU error during offscreen rendering: {error}");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 struct OffscreenRenderTarget {
     texture: wgpu::Texture,
@@ -2977,7 +3127,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "bench-support"))]
+    #[cfg(target_os = "linux")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -3066,6 +3216,204 @@ mod tests {
         }
 
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offscreen_renderer_draws_into_host_texture_and_preserves_alpha() -> Result<()> {
+        let mut renderer = WgpuOffscreenRenderer::new()?;
+        let context = renderer.context().clone();
+        // The host, not the renderer, allocates and owns both textures.
+        let extent = wgpu::Extent3d {
+            width: 32,
+            height: 16,
+            depth_or_array_layers: 1,
+        };
+        let format = renderer.target_format();
+        let allocate = |label, usage| {
+            context.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let target = allocate(
+            "host_target",
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let snapshot = allocate(
+            "host_snapshot",
+            wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 8., 16., gpui::red()));
+        scene.insert_primitive(solid_quad(8., 0., 8., 16., gpui::blue().opacity(0.5)));
+        scene.finish();
+        renderer.render_to_texture(&scene, &target)?;
+
+        // Consume the rendered texture in the host's next GPU submission,
+        // without waiting or mapping a CPU buffer in between.
+        let mut encoder = context.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &snapshot,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            extent,
+        );
+        context
+            .queue
+            .submit([encoder.finish()])
+            .context("host snapshot submission failed")?;
+
+        // Reuse the host texture for a second frame. It must clear old
+        // content without touching the independently owned snapshot.
+        let mut second_scene = Scene::default();
+        second_scene.insert_primitive(solid_quad(24., 0., 8., 16., gpui::rgb(0x00ff00).into()));
+        second_scene.finish();
+        let submission = renderer.render_to_texture(&second_scene, &target)?;
+        context.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })?;
+
+        let read = |texture: wgpu::Texture| {
+            let view = texture.create_view(&Default::default());
+            renderer
+                .core
+                .read_render_target(&OffscreenRenderTarget { texture, view })
+        };
+        let first = read(snapshot)?;
+        let second = read(target)?;
+        let pixel = |pixels: &BgraPixels, x: usize| {
+            let offset = (pixels.width as usize * 8 + x) * 4;
+            <[u8; 4]>::try_from(&pixels.bytes[offset..offset + 4]).unwrap()
+        };
+        assert_eq!(pixel(&first, 4), [0, 0, 255, 255]);
+        let half_blue = pixel(&first, 12);
+        assert!((127..=128).contains(&half_blue[0]), "{half_blue:?}");
+        assert_eq!(&half_blue[1..3], &[0, 0]);
+        assert!((127..=128).contains(&half_blue[3]), "{half_blue:?}");
+        assert_eq!(pixel(&first, 20), [0, 0, 0, 0]);
+        assert_eq!(pixel(&second, 4), [0, 0, 0, 0]);
+        assert_eq!(pixel(&second, 28), [0, 255, 0, 255]);
+        renderer.check_gpu_errors()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offscreen_renderers_share_a_context_across_target_sizes() -> Result<()> {
+        let mut first = WgpuOffscreenRenderer::new()?;
+        let context = first.context().clone();
+        let mut second =
+            WgpuOffscreenRenderer::with_context(&context, wgpu::TextureFormat::Rgba8Unorm)?;
+        let make_target = |width, height, format| {
+            let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("host_texture"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&Default::default());
+            OffscreenRenderTarget { texture, view }
+        };
+        let mut red = Scene::default();
+        red.insert_primitive(solid_quad(0., 0., 8., 8., gpui::red()));
+        red.finish();
+        let small = make_target(8, 8, first.target_format());
+        first.render_to_texture(&red, &small.texture)?;
+
+        let mut blue = Scene::default();
+        blue.insert_primitive(solid_quad(0., 0., 16., 8., gpui::blue()));
+        blue.finish();
+        let wide = make_target(16, 8, second.target_format());
+        second.render_to_texture(&blue, &wide.texture)?;
+
+        // Resize only the first renderer. The previous target and the
+        // second renderer's pixels must survive independent submissions.
+        let tall = make_target(8, 16, first.target_format());
+        first.render_to_texture(&red, &tall.texture)?;
+        let small_pixels = first.core.read_render_target(&small)?;
+        let wide_pixels = second.core.read_render_target(&wide)?;
+        let tall_pixels = first.core.read_render_target(&tall)?;
+        assert_eq!(&small_pixels.bytes[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&wide_pixels.bytes[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&tall_pixels.bytes[0..4], &[0, 0, 255, 255]);
+        assert_eq!(
+            &tall_pixels.bytes[(8 * 8 * 4)..(8 * 8 * 4 + 4)],
+            &[0, 0, 0, 0]
+        );
+        first.check_gpu_errors()?;
+        second.check_gpu_errors()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offscreen_renderer_validates_host_targets() -> Result<()> {
+        let mut renderer = WgpuOffscreenRenderer::new()?;
+        let context = renderer.context().clone();
+        let mut descriptor = wgpu::TextureDescriptor {
+            label: Some("invalid_target"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: renderer.target_format(),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        };
+        let scene = Scene::default();
+        let invalid = context.device.create_texture(&descriptor);
+        assert!(renderer.render_to_texture(&scene, &invalid).is_err());
+        descriptor.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        descriptor.mip_level_count = 2;
+        let invalid = context.device.create_texture(&descriptor);
+        assert!(renderer.render_to_texture(&scene, &invalid).is_err());
+        descriptor.mip_level_count = 1;
+        descriptor.format = descriptor.format.add_srgb_suffix();
+        let invalid = context.device.create_texture(&descriptor);
+        assert!(renderer.render_to_texture(&scene, &invalid).is_err());
+
+        descriptor.format = renderer.target_format();
+        let valid = context.device.create_texture(&descriptor);
+        renderer.render_to_texture(&scene, &valid)?;
+        renderer.check_gpu_errors()?;
         Ok(())
     }
 
