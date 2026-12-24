@@ -15,7 +15,7 @@ use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
     Proxy,
-    protocol::{wl_callback, wl_output, wl_seat, wl_surface},
+    protocol::{wl_callback, wl_output, wl_region, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
@@ -2404,6 +2404,19 @@ fn add_rounded_rect(
     }
 }
 
+fn update_kde_blur_region(
+    blur: &org_kde_kwin_blur::OrgKdeKwinBlur,
+    region: &wl_region::WlRegion,
+    area: Bounds<i32>,
+    radii: Corners<Pixels>,
+) {
+    add_rounded_rect(area, radii, |x, y, width, height| {
+        region.add(x, y, width, height);
+    });
+    blur.set_region(Some(region));
+    blur.commit();
+}
+
 fn update_window(mut state: RefMut<WaylandWindowState>) {
     let opaque = !state.is_transparent();
 
@@ -2479,7 +2492,12 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
                 let blur = blur_manager.create(&state.surface, &state.globals.qh, ());
                 state.kde_blur = Some(blur);
             }
-            state.kde_blur.as_ref().unwrap().commit();
+            update_kde_blur_region(
+                state.kde_blur.as_ref().unwrap(),
+                &region,
+                area,
+                state.client_corner_radii,
+            );
         } else {
             blur_manager.unset(&state.surface);
             if let Some(b) = state.kde_blur.take() {
@@ -2769,5 +2787,107 @@ mod rounded_rect_tests {
             let area = Bounds::new(point(10, 20), dimensions);
             assert!(rectangles(area, Corners::all(px(4.0))).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod kde_blur_tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    use gpui::{Bounds, Corners, point, px, size};
+    use wayland_client::{
+        Connection, Proxy, delegate_noop,
+        protocol::{
+            wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
+            wl_surface::WlSurface,
+        },
+    };
+    use wayland_protocols_plasma::blur::client::{
+        org_kde_kwin_blur::OrgKdeKwinBlur, org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
+    };
+
+    struct State;
+    delegate_noop!(State: ignore WlRegistry);
+    delegate_noop!(State: ignore WlCompositor);
+    delegate_noop!(State: ignore WlSurface);
+    delegate_noop!(State: ignore WlRegion);
+    delegate_noop!(State: ignore OrgKdeKwinBlurManager);
+    delegate_noop!(State: ignore OrgKdeKwinBlur);
+
+    // A fake wire peer observes real Wayland requests without a compositor or GPU.
+    fn requests(radii: Corners<gpui::Pixels>) -> (Vec<[i32; 4]>, Vec<(u16, Vec<u32>)>, u32) {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let compositor: WlCompositor = registry.bind(1, 1, &handle, ());
+        let manager: OrgKdeKwinBlurManager = registry.bind(2, 1, &handle, ());
+        let surface = compositor.create_surface(&handle, ());
+        let region = compositor.create_region(&handle, ());
+        let blur = manager.create(&surface, &handle, ());
+        let region_id = region.id().protocol_id();
+        let blur_id = blur.id().protocol_id();
+
+        super::update_kde_blur_region(
+            &blur,
+            &region,
+            Bounds::new(point(10, 20), size(8, 8)),
+            radii,
+        );
+        connection.flush().unwrap();
+
+        // No more requests will arrive; all the small writes fit in the socket buffer.
+        server.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            match server.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+
+        let mut rectangles = Vec::new();
+        let mut blur_requests = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let word = |at| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+            let id = word(offset);
+            let header = word(offset + 4);
+            let opcode = (header & 0xffff) as u16;
+            let end = offset + (header >> 16) as usize;
+            let args = (offset + 8..end).step_by(4).map(word).collect::<Vec<_>>();
+            if id == region_id && opcode == 1 {
+                rectangles.push(
+                    args.iter()
+                        .map(|&n| n as i32)
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap(),
+                );
+            } else if id == blur_id {
+                blur_requests.push((opcode, args));
+            }
+            offset = end;
+        }
+        (rectangles, blur_requests, region_id)
+    }
+
+    #[test]
+    fn legacy_blur_sets_region_before_commit() {
+        let (rectangles, blur_requests, id) = requests(Corners::default());
+        assert_eq!(rectangles, vec![[10, 20, 8, 8]]);
+        assert_eq!(blur_requests, vec![(1, vec![id]), (0, vec![])]);
+    }
+
+    #[test]
+    fn legacy_blur_excludes_rounded_corners() {
+        let (rectangles, blur_requests, id) = requests(Corners::all(px(4.0)));
+        assert_eq!(rectangles.first(), Some(&[12, 20, 4, 1]));
+        assert_eq!(blur_requests, vec![(1, vec![id]), (0, vec![])]);
     }
 }
