@@ -56,3 +56,12 @@ intermediate resources, not the target. Use `with_context` to share an existing
 GPUI WGPU context between renderers. Importing/exporting native GPU handles,
 external synchronization, damage tracking and implementing an embedded
 `PlatformWindow` are outside this API.
+
+On Linux, the offscreen widget regression test exercises a real GPUI view
+with text and a click handler on the test platform. A separate host GPU pass
+samples and composites its texture; pixel reads are restricted to test
+assertions. It does not require a native window or display server.
+
+```sh
+cargo test --locked -p gpui_renderer_wgpu --lib offscreen_widget_scene
+```

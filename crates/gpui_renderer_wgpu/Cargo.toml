@@ -67,6 +67,9 @@ naga = { version = "31.0.1", features = ["wgsl-in"] }
 # The no-op backend tests adapter selection without a GPU or a window.
 wgpu = { workspace = true, features = ["noop"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 [[bench]]
 name = "layout_line"
 harness = false
