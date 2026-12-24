@@ -3668,3 +3668,6 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod offscreen_widget_test;
+
+#[cfg(all(test, target_os = "linux"))]
+mod offscreen_egl_test;

@@ -69,6 +69,8 @@ wgpu = { workspace = true, features = ["noop"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+glow = "0.18.0"
+khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 
 [[bench]]
 name = "layout_line"

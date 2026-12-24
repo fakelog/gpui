@@ -65,3 +65,21 @@ assertions. It does not require a native window or display server.
 ```sh
 cargo test --locked -p gpui_renderer_wgpu --lib offscreen_widget_scene
 ```
+
+An opt-in Linux EGL interop test illustrates a native consumer instead of
+another WGPU render pass: with the WGPU GL backend, it creates an EGLImage
+from the target texture, imports that image as a texture in an independent
+GLES context on the same EGL display, and synchronizes both directions
+with EGL fences. Two frames reuse the same image; the consumer frames are
+read back only for final pixel assertions.
+
+```sh
+EGL_PLATFORM=surfaceless cargo test --locked -p gpui_renderer_wgpu --lib \
+    offscreen_gl_texture_is_consumed -- --ignored --test-threads=1
+```
+
+This test needs EGL 1.5, GL texture image support and `GL_OES_EGL_image`.
+It is deliberately opt-in, since not all drivers provide these features.
+The host and producer remain on one EGL display; it does not prove Vulkan
+DMA-BUF import/export or cross-device synchronization. Those require a
+compatible DRM render device, modifiers and native fence support.

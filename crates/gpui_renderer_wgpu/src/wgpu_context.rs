@@ -202,7 +202,13 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
-        let instance = Self::instance(None);
+        Self::create_headless_with_instance(Self::instance(None))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn create_headless_with_instance(
+        instance: wgpu::Instance,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
